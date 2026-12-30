@@ -110,6 +110,9 @@ pub(super) const MESSAGES: Messages = &[
     (TRAY_PLUGIN_FAILED, "Plugin: {name} (failed)"),
     (TRAY_PLUGIN_CANCELLED, "Plugin: {name} (cancelled)"),
     (TRAY_FORWARDS_PLUGINS_IDLE, "Forwards: 0 · Plugins: Idle"),
+    (TRAY_FORWARDS_PLUGINS_HEADER, "Forwards & Plugins"),
+    (TRAY_STATUS_IDLE, "Status: Idle"),
+    (TRAY_QUIT_SHORT, "Quit"),
     (TRAY_REFRESH, "Refresh status now"),
     (SETTINGS_ABOUT_TITLE, "About"),
     (

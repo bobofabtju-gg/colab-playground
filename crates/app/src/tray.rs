@@ -22,7 +22,7 @@ use crate::{
     route::Route,
     state::{AppState, Load, Overlay, RunPhase, TrayStatus, runtime_label},
     ui::{
-        metrics::{POPOVER_SCREEN_MARGIN, POPOVER_TOP_GAP, POPOVER_WIDTH},
+        metrics::{POPOVER_RADIUS, POPOVER_TOP_GAP, POPOVER_WIDTH},
         tray_popover::{TrayPopoverView, preferred_height},
     },
 };
@@ -35,8 +35,6 @@ const SECONDS_PER_HOUR: f64 = 3600.0;
 const MAX_RUNTIMES_SHOWN: usize = 8;
 /// Maximum active port forwards listed individually before the native menu truncates.
 const MAX_FORWARDS_SHOWN: usize = 6;
-/// Half divisor used to center the popover horizontally beneath the menu bar icon.
-const HALF: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
@@ -154,19 +152,10 @@ fn toggle_popover(anchor: MenuBarAnchor, cx: &mut App) {
         return;
     };
     let height = preferred_height(state.read(cx));
-    let width_f = f32::from(POPOVER_WIDTH);
-    let height_f = f32::from(height);
-    let margin_f = f32::from(POPOVER_SCREEN_MARGIN);
-    let max_x = (anchor.screen_width - width_f - margin_f).max(margin_f);
-    let x = (anchor.center_x - width_f / HALF).clamp(margin_f, max_x);
-    // gpui_platform_macos places NSRect.origin.y (the window's bottom edge) at
-    // `screen_height - bounds.origin.y`, so passing `top_y + height` anchors the top edge
-    // cleanly right below the macOS menu bar icon.
-    let y = anchor.bottom_y + f32::from(POPOVER_TOP_GAP) + height_f;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(x), px(y)),
+            point(px(0.0), px(0.0)),
             size(POPOVER_WIDTH, height),
         ))),
         titlebar: None,
@@ -176,17 +165,24 @@ fn toggle_popover(anchor: MenuBarAnchor, cx: &mut App) {
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: WindowBackgroundAppearance::Transparent,
         ..Default::default()
     };
 
     let opening = cx.open_window(options, move |window, cx| {
-        cx.new(|cx| TrayPopoverView::new(state, window, cx))
+        cx.new(|cx| TrayPopoverView::new(state, anchor, height, window, cx))
     });
     cx.spawn(async move |cx| {
         let opened = opening.await;
         cx.update(|cx| match opened {
             Ok(handle) => {
+                platform::style_and_place_menubar_popover(
+                    anchor,
+                    f32::from(POPOVER_WIDTH),
+                    f32::from(height),
+                    f32::from(POPOVER_RADIUS),
+                    f32::from(POPOVER_TOP_GAP),
+                );
                 if cx.has_global::<Tray>() {
                     cx.global_mut::<Tray>().popover = Some(handle);
                 }

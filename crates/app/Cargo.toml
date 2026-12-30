@@ -60,8 +60,11 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
+    "NSApplication",
     "NSButton",
+    "NSColor",
     "NSControl",
+    "NSEvent",
     "NSImage",
     "NSResponder",
     "NSScreen",
@@ -69,9 +72,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSVisualEffectView",
     "NSWindow",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Asks the session bus whether a tray shows the tray icon. Already built for Ely's tray, with

@@ -107,6 +107,9 @@ pub(super) const MESSAGES: Messages = &[
     (TRAY_PLUGIN_FAILED, "플러그인: {name} (실패)"),
     (TRAY_PLUGIN_CANCELLED, "플러그인: {name} (취소됨)"),
     (TRAY_FORWARDS_PLUGINS_IDLE, "포워딩: 0 · 플러그인: 유휴"),
+    (TRAY_FORWARDS_PLUGINS_HEADER, "포트 포워딩 및 플러그인"),
+    (TRAY_STATUS_IDLE, "상태: 유휴"),
+    (TRAY_QUIT_SHORT, "종료"),
     (TRAY_REFRESH, "지금 상태 새로고침"),
     (SETTINGS_ABOUT_TITLE, "정보"),
     (

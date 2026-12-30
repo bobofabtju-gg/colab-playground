@@ -109,6 +109,9 @@ pub(super) const MESSAGES: Messages = &[
     (TRAY_PLUGIN_FAILED, "外掛：{name}（失敗）"),
     (TRAY_PLUGIN_CANCELLED, "外掛：{name}（已取消）"),
     (TRAY_FORWARDS_PLUGINS_IDLE, "轉送：0 · 外掛：閒置"),
+    (TRAY_FORWARDS_PLUGINS_HEADER, "連接埠轉送與外掛"),
+    (TRAY_STATUS_IDLE, "狀態：閒置中"),
+    (TRAY_QUIT_SHORT, "結束"),
     (TRAY_REFRESH, "立即重新整理狀態"),
     (SETTINGS_ABOUT_TITLE, "關於"),
     (

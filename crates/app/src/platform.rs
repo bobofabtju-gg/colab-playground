@@ -452,18 +452,40 @@ pub fn refresh_menu_bar(menus: impl FnOnce(&App) -> Vec<gpui::Menu>, cx: &mut Ap
     let _ = (menus, cx);
 }
 
-/// Screen anchor (top-left GPUI coordinates) directly below the macOS menu bar icon.
+/// Screen anchor in AppKit global screen coordinates directly below the macOS menu bar icon.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuBarAnchor {
-    pub center_x: f32,
-    pub bottom_y: f32,
-    pub screen_width: f32,
+    pub global_center_x: f64,
+    pub global_bottom_y: f64,
+    pub visible_min_x: f64,
+    pub visible_max_x: f64,
 }
 
 /// Whether this OS uses a blurred glass popover attached to the menu bar icon instead of a
 /// plain native menu.
 pub fn supports_menubar_popover() -> bool {
     cfg!(target_os = "macos")
+}
+
+/// Applies native AppKit menu-bar popover styling (`NSVisualEffectMaterial::Menu` behind-window
+/// blur + continuous corner clipping) and pins the popup panel directly beneath `anchor`.
+pub fn style_and_place_menubar_popover(
+    anchor: MenuBarAnchor,
+    width: f32,
+    height: f32,
+    corner_radius: f32,
+    top_gap: f32,
+) {
+    #[cfg(target_os = "macos")]
+    mac_menubar::style_and_place_popover(
+        anchor,
+        f64::from(width),
+        f64::from(height),
+        f64::from(corner_radius),
+        f64::from(top_gap),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let _ = (anchor, width, height, corner_radius, top_gap);
 }
 
 #[cfg(target_os = "macos")]
@@ -474,14 +496,22 @@ mod mac_menubar {
     use gpui::{App, AsyncApp};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-        runtime::NSObject, sel,
+        runtime::{AnyObject, Bool, NSObject},
+        sel,
     };
     use objc2_app_kit::{
-        NSImage, NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+        NSApplication, NSAutoresizingMaskOptions, NSColor, NSEvent, NSImage, NSScreen,
+        NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSVisualEffectBlendingMode,
+        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
     };
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
     use super::MenuBarAnchor;
+
+    /// Matches `NSPopUpWindowLevel` used by `gpui_platform_macos` for `WindowKind::PopUp`.
+    const POPUP_WINDOW_LEVEL: isize = 101;
+    /// Tag attached to our native `NSVisualEffectView` so we never insert duplicates.
+    const EFFECT_VIEW_TAG: isize = 0x4350_474C;
 
     type OnClick = Rc<dyn Fn(MenuBarAnchor, &mut App)>;
 
@@ -526,40 +556,138 @@ mod mac_menubar {
     }
 
     fn anchor_for(status_item: &NSStatusItem, mtm: MainThreadMarker) -> MenuBarAnchor {
-        const FALLBACK_CENTER_X: f32 = 1100.0;
-        const FALLBACK_BOTTOM_Y: f32 = 28.0;
-        const FALLBACK_SCREEN_WIDTH: f32 = 1440.0;
+        const FALLBACK_WIDTH: f64 = 1440.0;
+        const FALLBACK_TOP_Y: f64 = 875.0;
         const HALF: f64 = 2.0;
 
+        let mouse = NSEvent::mouseLocation();
+        let screens = NSScreen::screens(mtm);
+        let mut active_screen = NSScreen::mainScreen(mtm);
+        for screen in screens.iter() {
+            let f = screen.frame();
+            if mouse.x >= f.origin.x
+                && mouse.x <= f.origin.x + f.size.width
+                && mouse.y >= f.origin.y
+                && mouse.y <= f.origin.y + f.size.height
+            {
+                active_screen = Some(screen);
+                break;
+            }
+        }
+
+        let (vis_min_x, vis_max_x, menu_bottom_y) = match active_screen {
+            Some(ref s) => {
+                let vf = s.visibleFrame();
+                (
+                    vf.origin.x,
+                    vf.origin.x + vf.size.width,
+                    vf.origin.y + vf.size.height,
+                )
+            }
+            None => (0.0, FALLBACK_WIDTH, FALLBACK_TOP_Y),
+        };
+
         if let Some(button) = status_item.button(mtm)
-            && let Some(window) = button.window()
+            && let Some(btn_window) = button.window()
         {
-            let frame = window.frame();
-            let screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
-            let screen_frame = screen.map(|s| s.frame());
-            let (origin_x, origin_y, screen_width, screen_height) = match screen_frame {
-                Some(sf) => (sf.origin.x, sf.origin.y, sf.size.width, sf.size.height),
-                None => (
-                    0.0,
-                    0.0,
-                    FALLBACK_SCREEN_WIDTH as f64,
-                    FALLBACK_SCREEN_WIDTH as f64,
-                ),
-            };
-            let center_x = (frame.origin.x - origin_x + frame.size.width / HALF) as f32;
-            let bottom_y = (origin_y + screen_height - frame.origin.y).max(0.0) as f32;
-            return MenuBarAnchor {
-                center_x,
-                bottom_y,
-                screen_width: screen_width as f32,
-            };
+            let bounds_in_win = button.convertRect_toView(button.bounds(), None);
+            let screen_rect = btn_window.convertRectToScreen(bounds_in_win);
+            if screen_rect.size.width > 0.0 {
+                let screen_opt = btn_window.screen().or(active_screen);
+                let (vmin, vmax) = match screen_opt {
+                    Some(s) => {
+                        let vf = s.visibleFrame();
+                        (vf.origin.x, vf.origin.x + vf.size.width)
+                    }
+                    None => (vis_min_x, vis_max_x),
+                };
+                return MenuBarAnchor {
+                    global_center_x: screen_rect.origin.x + screen_rect.size.width / HALF,
+                    global_bottom_y: screen_rect.origin.y,
+                    visible_min_x: vmin,
+                    visible_max_x: vmax,
+                };
+            }
         }
 
         MenuBarAnchor {
-            center_x: FALLBACK_CENTER_X,
-            bottom_y: FALLBACK_BOTTOM_Y,
-            screen_width: FALLBACK_SCREEN_WIDTH,
+            global_center_x: mouse.x,
+            global_bottom_y: menu_bottom_y,
+            visible_min_x: vis_min_x,
+            visible_max_x: vis_max_x,
         }
+    }
+
+    pub fn style_and_place_popover(
+        anchor: MenuBarAnchor,
+        width: f64,
+        height: f64,
+        corner_radius: f64,
+        top_gap: f64,
+    ) {
+        const EDGE_MARGIN: f64 = 8.0;
+        const HALF: f64 = 2.0;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let windows = app.windows();
+
+        let mut target_panel = None;
+        for win in windows.iter() {
+            if win.level() == POPUP_WINDOW_LEVEL && win.isVisible() {
+                target_panel = Some(win);
+            }
+        }
+        let Some(panel) = target_panel else {
+            return;
+        };
+
+        let min_x = anchor.visible_min_x + EDGE_MARGIN;
+        let max_x = (anchor.visible_max_x - width - EDGE_MARGIN).max(min_x);
+        let x = (anchor.global_center_x - width / HALF).clamp(min_x, max_x);
+        let y = anchor.global_bottom_y - top_gap - height;
+        let target_frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
+
+        panel.setOpaque(false);
+        panel.setBackgroundColor(Some(&NSColor::clearColor()));
+        panel.setHasShadow(true);
+
+        if let Some(content_view) = panel.contentView() {
+            content_view.setWantsLayer(true);
+            unsafe {
+                let layer: *mut AnyObject = msg_send![&*content_view, layer];
+                if !layer.is_null() {
+                    let _: () = msg_send![layer, setCornerRadius: corner_radius];
+                    let _: () = msg_send![layer, setMasksToBounds: Bool::YES];
+                }
+            }
+
+            let existing = content_view.viewWithTag(EFFECT_VIEW_TAG);
+            if existing.is_none() {
+                let bounds = content_view.bounds();
+                let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), bounds);
+                effect.setMaterial(NSVisualEffectMaterial::Menu);
+                effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                effect.setState(NSVisualEffectState::Active);
+                effect.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable,
+                );
+                unsafe {
+                    let _: () = msg_send![&*effect, setTag: EFFECT_VIEW_TAG];
+                    content_view.addSubview_positioned_relativeTo(
+                        &effect,
+                        NSWindowOrderingMode::Below,
+                        None,
+                    );
+                }
+            }
+        }
+
+        panel.setFrame_display(target_frame, true);
+        panel.invalidateShadow();
     }
 
     pub struct MenuBarPopoverButton {

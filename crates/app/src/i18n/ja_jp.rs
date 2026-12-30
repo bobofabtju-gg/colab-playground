@@ -119,6 +119,9 @@ pub(super) const MESSAGES: Messages = &[
     (TRAY_PLUGIN_FAILED, "プラグイン: {name}（失敗）"),
     (TRAY_PLUGIN_CANCELLED, "プラグイン: {name}（キャンセル）"),
     (TRAY_FORWARDS_PLUGINS_IDLE, "転送: 0 · プラグイン: 待機中"),
+    (TRAY_FORWARDS_PLUGINS_HEADER, "ポート転送とプラグイン"),
+    (TRAY_STATUS_IDLE, "状態: アイドル"),
+    (TRAY_QUIT_SHORT, "終了"),
     (TRAY_REFRESH, "今すぐ状態を更新"),
     (SETTINGS_ABOUT_TITLE, "このアプリについて"),
     (

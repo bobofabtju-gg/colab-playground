@@ -1,11 +1,13 @@
-//! Apple HIG Control Center style translucent glass popover anchored directly beneath the
-//! macOS menu bar icon. Layout, typography, spacing and sections mirror macOS's native Battery
-//! menu bar dropdown:
-//! 1. Header: title (left) + live balance/rate (right), plus account & ETA sublines
-//! 2. Full-width pill action bar ("Refresh status now")
-//! 3. Section 1: Active Runtimes (with circular Apple-styled status badges)
-//! 4. Section 2: Port Forwards & Plugins (muted section header + compact rows)
-//! 5. Footer: Open Colab Playground & Quit
+//! Apple macOS Control Center / Battery style translucent dropdown card anchored directly
+//! beneath the menu bar icon.
+//!
+//! Visual structure strictly mirrors macOS's native Battery dropdown:
+//! 1. Header: bold title (left) + live CU balance (right), followed by 2 tight metadata lines
+//!    (Account + Status / Burn & ETA, without duplicating the balance)
+//! 2. Divider → Compact 25px pill button ("Refresh status now") → Divider
+//! 3. Section 1 ("Sessions / Active Runtimes"): bold 12px heading + 22px circular icon rows
+//! 4. Divider → Section 2 ("Forwards & Plugins"): muted 12px heading + 20px rounded-icon rows
+//! 5. Divider → Footer: "Open Colab Playground" (left) + compact "Quit" (right)
 
 use std::time::Duration;
 
@@ -26,18 +28,20 @@ use gpui::{
 use crate::{
     app, format,
     i18n::{keys, tr, tr_args},
+    platform::{self, MenuBarAnchor},
     route::Route,
     state::{AppState, Load, Overlay, RunPhase, runtime_label},
     ui::metrics::{
-        APPLE_BLUE_HEX, APPLE_GREEN_HEX, APPLE_ORANGE_HEX, APPLE_RED_HEX,
-        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE, POPOVER_BORDER_ALPHA,
-        POPOVER_CAPTION_SIZE, POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT,
-        POPOVER_GLASS_DARK_ALPHA, POPOVER_GLASS_LIGHT_ALPHA, POPOVER_ICON_CIRCLE,
-        POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT, POPOVER_PADDING_X, POPOVER_PADDING_Y,
-        POPOVER_PILL_ALPHA, POPOVER_PILL_HEIGHT, POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS,
-        POPOVER_RADIUS, POPOVER_ROW_GAP, POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA,
-        POPOVER_SECTION_GAP, POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE,
-        POPOVER_TITLE_SIZE, POPOVER_WARNING_HEIGHT,
+        APPLE_BLUE_HEX, APPLE_GREEN_HEX, APPLE_ORANGE_HEX, APPLE_RED_HEX, POPOVER_ACTION_RADIUS,
+        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE,
+        POPOVER_BORDER_DARK_ALPHA, POPOVER_BORDER_LIGHT_ALPHA, POPOVER_CAPTION_SIZE,
+        POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_FOOTER_HEIGHT,
+        POPOVER_HEADER_LINE_GAP, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT,
+        POPOVER_PADDING_X, POPOVER_PADDING_Y, POPOVER_PILL_ALPHA, POPOVER_PILL_HEIGHT,
+        POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS, POPOVER_RADIUS, POPOVER_ROW_GAP,
+        POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA, POPOVER_SECTION_GAP,
+        POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE, POPOVER_SUBTITLE_EXTRA_HEIGHT,
+        POPOVER_TITLE_SIZE, POPOVER_TOP_GAP, POPOVER_WARNING_HEIGHT, POPOVER_WIDTH,
     },
 };
 
@@ -45,14 +49,25 @@ const SECONDS_PER_HOUR: f64 = 3600.0;
 const MAX_RUNTIMES_SHOWN: usize = 5;
 const MAX_FORWARDS_SHOWN: usize = 4;
 
-/// Estimates the ideal popover height from the current number of status rows so the entire
-/// summary fits cleanly without awkward empty gaps.
+/// Computes a tight, content-fitted popover height with zero excess bottom padding.
 pub fn preferred_height(state: &AppState) -> gpui::Pixels {
-    let runtime_rows = match state.runtimes() {
+    let (runtime_rows, subtitle_rows) = match state.runtimes() {
         Load::Ready(view) if !view.runtimes.is_empty() => {
-            view.runtimes.len().min(MAX_RUNTIMES_SHOWN)
+            let shown = view.runtimes.len().min(MAX_RUNTIMES_SHOWN);
+            let with_sub = view
+                .runtimes
+                .iter()
+                .take(MAX_RUNTIMES_SHOWN)
+                .filter(|rt| {
+                    rt.region.is_some()
+                        || rt.estimated_rate_cu_per_hour.is_some_and(|r| r > 0.0)
+                        || rt.auto_stop_at.is_some()
+                        || !rt.managed
+                })
+                .count();
+            (shown, with_sub)
         }
-        _ => 1,
+        _ => (1, 0),
     };
     let active_tunnels = state
         .tunnels()
@@ -67,7 +82,9 @@ pub fn preferred_height(state: &AppState) -> gpui::Pixels {
         .map(|v| v.unmanaged_runtimes)
         .sum::<u32>();
 
-    let mut height = POPOVER_BASE_HEIGHT + POPOVER_ROW_HEIGHT * ((runtime_rows + extra_rows) as f32);
+    let mut height = POPOVER_BASE_HEIGHT
+        + POPOVER_ROW_HEIGHT * ((runtime_rows + extra_rows) as f32)
+        + POPOVER_SUBTITLE_EXTRA_HEIGHT * (subtitle_rows as f32);
     if unmanaged > 0 {
         height += POPOVER_WARNING_HEIGHT;
     }
@@ -76,11 +93,33 @@ pub fn preferred_height(state: &AppState) -> gpui::Pixels {
 
 pub struct TrayPopoverView {
     state: Entity<AppState>,
+    anchor: MenuBarAnchor,
+    last_height: gpui::Pixels,
 }
 
 impl TrayPopoverView {
-    pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+    pub fn new(
+        state: Entity<AppState>,
+        anchor: MenuBarAnchor,
+        initial_height: gpui::Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&state, |this, _, cx| {
+            let new_height = preferred_height(this.state.read(cx));
+            if new_height != this.last_height {
+                this.last_height = new_height;
+                platform::style_and_place_menubar_popover(
+                    this.anchor,
+                    f32::from(POPOVER_WIDTH),
+                    f32::from(new_height),
+                    f32::from(POPOVER_RADIUS),
+                    f32::from(POPOVER_TOP_GAP),
+                );
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_activation(window, |_, window, cx| {
             if !window.is_window_active() {
                 window.remove_window();
@@ -88,7 +127,11 @@ impl TrayPopoverView {
             }
         })
         .detach();
-        Self { state }
+        Self {
+            state,
+            anchor,
+            last_height: initial_height,
+        }
     }
 
     fn open_route(&self, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) {
@@ -122,17 +165,12 @@ impl Render for TrayPopoverView {
         let fg = theme.colors.fg;
         let muted = theme.colors.fg_muted;
 
-        // Ultra-subtle tint over macOS's native NSVisualEffectView so the behind-window blur
-        // stays crystal-clear like macOS Control Center / Battery dropdown.
-        let glass_tint = if is_dark {
-            black().opacity(POPOVER_GLASS_DARK_ALPHA)
-        } else {
-            white().opacity(POPOVER_GLASS_LIGHT_ALPHA)
-        };
+        // Completely transparent GPUI surface so macOS's native `NSVisualEffectMaterial::Menu`
+        // backdrop renders authentic system translucency without any opaque grey/white veil.
         let border_color = if is_dark {
-            white().opacity(POPOVER_BORDER_ALPHA)
+            white().opacity(POPOVER_BORDER_DARK_ALPHA)
         } else {
-            black().opacity(POPOVER_DIVIDER_ALPHA)
+            black().opacity(POPOVER_BORDER_LIGHT_ALPHA)
         };
         let divider_color = fg.opacity(POPOVER_DIVIDER_ALPHA);
         let pill_bg = fg.opacity(POPOVER_PILL_ALPHA);
@@ -157,14 +195,13 @@ impl Render for TrayPopoverView {
             ),
             _ => tr(cx, keys::NAV_SESSIONS),
         };
-        let extras_heading = tr(cx, keys::NAV_PLUGINS);
+        let extras_heading = tr(cx, keys::TRAY_FORWARDS_PLUGINS_HEADER);
 
         let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .rounded(POPOVER_RADIUS)
-            .bg(glass_tint)
             .border_1()
             .border_color(border_color)
             .px(POPOVER_PADDING_X)
@@ -173,18 +210,17 @@ impl Render for TrayPopoverView {
             .text_color(fg)
             .overflow_hidden();
 
-        // 1. Header (mirrors "Battery | On Hold: 80%" + 2 compact sublines).
+        // 1. Header ("Colab Playground | 2,496.9 CU" + Account + Status/ETA, tight 2px spacing).
         let mut header = div()
             .flex()
             .flex_col()
-            .gap_0p5()
+            .gap(POPOVER_HEADER_LINE_GAP)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .mb_0p5()
                     .child(
                         div()
                             .text_size(POPOVER_TITLE_SIZE)
@@ -230,27 +266,28 @@ impl Render for TrayPopoverView {
             );
         }
 
-        // 2. Full-width pill bar (mirrors "Charge to Full Now").
+        // 2. Compact 25px pill button (mirrors "Charge to Full Now" sandwiched between dividers).
         let refresh_pill = div()
             .id("popover-refresh-pill")
             .w_full()
             .h(POPOVER_PILL_HEIGHT)
             .flex()
             .items_center()
-            .rounded(POPOVER_PILL_RADIUS)
+            .rounded(POPOVER_ACTION_RADIUS)
             .bg(pill_bg)
             .hover(move |s| s.bg(pill_hover))
             .cursor_pointer()
-            .px_3()
+            .px_2p5()
             .text_size(POPOVER_BODY_SIZE)
             .child(tr(cx, keys::TRAY_REFRESH))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
 
-        // 3. Section 1: Runtimes (mirrors "Energy Mode" with circular icon badges).
+        // 3. Section 1: Runtimes (mirrors "Energy Mode").
         let mut runtimes_box = div().flex().flex_col().gap(POPOVER_ROW_GAP).child(
             div()
                 .text_size(POPOVER_CAPTION_SIZE)
                 .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
                 .child(runtimes_heading),
         );
 
@@ -263,7 +300,7 @@ impl Render for TrayPopoverView {
                 RowTone::Idle => idle_badge,
             };
             let icon_fg = match row.tone {
-                RowTone::Idle => fg,
+                RowTone::Idle => muted,
                 _ => white(),
             };
             let route = row.route;
@@ -272,8 +309,8 @@ impl Render for TrayPopoverView {
                     .id(("popover-rt", idx))
                     .flex()
                     .items_center()
-                    .gap_2p5()
-                    .rounded_md()
+                    .gap_2()
+                    .rounded(POPOVER_ACTION_RADIUS)
                     .px_1()
                     .py_0p5()
                     .hover(move |s| s.bg(row_hover))
@@ -342,8 +379,8 @@ impl Render for TrayPopoverView {
                     .id(("popover-extra", idx))
                     .flex()
                     .items_center()
-                    .gap_2p5()
-                    .rounded_md()
+                    .gap_2()
+                    .rounded(POPOVER_ACTION_RADIUS)
                     .px_1()
                     .py_0p5()
                     .hover(move |s| s.bg(row_hover))
@@ -354,7 +391,7 @@ impl Render for TrayPopoverView {
                     .child(
                         div()
                             .size(POPOVER_SMALL_ICON_CIRCLE)
-                            .rounded_md()
+                            .rounded_sm()
                             .bg(badge_bg)
                             .flex()
                             .items_center()
@@ -371,8 +408,9 @@ impl Render for TrayPopoverView {
             );
         }
 
-        // 5. Footer (mirrors "Battery Settings…").
+        // 5. Footer ("Open Colab Playground" left, compact "Quit" right).
         let footer = div()
+            .h(POPOVER_FOOTER_HEIGHT)
             .flex()
             .items_center()
             .justify_between()
@@ -380,8 +418,8 @@ impl Render for TrayPopoverView {
             .child(
                 div()
                     .id("popover-open-main")
-                    .rounded_md()
-                    .px_1()
+                    .rounded(POPOVER_ACTION_RADIUS)
+                    .px_1p5()
                     .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
@@ -394,14 +432,14 @@ impl Render for TrayPopoverView {
             .child(
                 div()
                     .id("popover-quit")
-                    .rounded_md()
-                    .px_1()
+                    .rounded(POPOVER_ACTION_RADIUS)
+                    .px_1p5()
                     .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
-                    .text_size(POPOVER_BODY_SIZE)
+                    .text_size(POPOVER_CAPTION_SIZE)
                     .text_color(muted)
-                    .child(tr(cx, keys::MENU_QUIT))
+                    .child(tr(cx, keys::TRAY_QUIT_SHORT))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.request_quit(window, cx);
                     })),
@@ -411,6 +449,7 @@ impl Render for TrayPopoverView {
 
         root = root
             .child(header)
+            .child(divider())
             .child(refresh_pill)
             .child(divider())
             .child(runtimes_box)
@@ -444,10 +483,6 @@ fn usage_header(state: &AppState, cx: &App) -> (SharedString, SharedString, Opti
     let summary = state.usage_summary();
     let badge = if summary.known == 0 {
         tr(cx, keys::TRAY_USAGE_UNKNOWN)
-    } else if summary.rate_cu_per_hour > 0.0 {
-        let bal = format::cu(cx, summary.balance_cu);
-        let rate = format::cu_rate(cx, summary.rate_cu_per_hour);
-        format!("{bal} · {rate}").into()
     } else {
         format::cu(cx, summary.balance_cu)
     };
@@ -460,6 +495,8 @@ fn usage_header(state: &AppState, cx: &App) -> (SharedString, SharedString, Opti
     let mut details = Vec::new();
     if summary.known > 0 {
         if summary.rate_cu_per_hour > 0.0 {
+            let rate = format::cu_rate(cx, summary.rate_cu_per_hour);
+            details.push(rate.to_string());
             let eta_secs =
                 (summary.balance_cu / summary.rate_cu_per_hour * SECONDS_PER_HOUR).max(0.0);
             if eta_secs.is_finite() {
@@ -468,8 +505,7 @@ fn usage_header(state: &AppState, cx: &App) -> (SharedString, SharedString, Opti
                 details.push(tr_args(cx, keys::TRAY_USAGE_ETA, &[("eta", &eta_text)]).to_string());
             }
         } else {
-            let bal = format::cu(cx, summary.balance_cu);
-            details.push(tr_args(cx, keys::TRAY_USAGE_IDLE, &[("balance", &bal)]).to_string());
+            details.push(tr(cx, keys::TRAY_STATUS_IDLE).to_string());
         }
         if summary.stale {
             details.push(tr(cx, keys::TRAY_USAGE_STALE).to_string());
