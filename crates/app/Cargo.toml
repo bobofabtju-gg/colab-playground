@@ -55,6 +55,24 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sys-locale = "0.3"
 url = "2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSButton",
+    "NSControl",
+    "NSImage",
+    "NSResponder",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Asks the session bus whether a tray shows the tray icon. Already built for Ely's tray, with
 # these features.

@@ -452,6 +452,182 @@ pub fn refresh_menu_bar(menus: impl FnOnce(&App) -> Vec<gpui::Menu>, cx: &mut Ap
     let _ = (menus, cx);
 }
 
+/// Screen anchor (top-left GPUI coordinates) directly below the macOS menu bar icon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MenuBarAnchor {
+    pub center_x: f32,
+    pub bottom_y: f32,
+    pub screen_width: f32,
+}
+
+/// Whether this OS uses a blurred glass popover attached to the menu bar icon instead of a
+/// plain native menu.
+pub fn supports_menubar_popover() -> bool {
+    cfg!(target_os = "macos")
+}
+
+#[cfg(target_os = "macos")]
+mod mac_menubar {
+    use std::rc::Rc;
+
+    use anyhow::Context as _;
+    use gpui::{App, AsyncApp};
+    use objc2::{
+        DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::NSObject, sel,
+    };
+    use objc2_app_kit::{
+        NSImage, NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::NSString;
+
+    use super::MenuBarAnchor;
+
+    type OnClick = Rc<dyn Fn(MenuBarAnchor, &mut App)>;
+
+    struct ClickIvars {
+        app: AsyncApp,
+        on_click: OnClick,
+        status_item: Retained<NSStatusItem>,
+    }
+
+    define_class!(
+        // SAFETY: NSObject has no subclassing rules; the class adds no custom Drop.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "ColabPlaygroundMenuBarTarget"]
+        #[ivars = ClickIvars]
+        struct Target;
+
+        impl Target {
+            #[unsafe(method(menuBarIconClicked:))]
+            fn clicked(&self, _sender: Option<&NSObject>) {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                let anchor = anchor_for(&self.ivars().status_item, mtm);
+                let on_click = self.ivars().on_click.clone();
+                self.ivars()
+                    .app
+                    .spawn(async move |cx| {
+                        let _ = cx.update(|cx| on_click(anchor, cx));
+                    })
+                    .detach();
+            }
+        }
+    );
+
+    impl Target {
+        fn new(ivars: ClickIvars, mtm: MainThreadMarker) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(ivars);
+            // SAFETY: NSObject's init takes no arguments and returns the object.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn anchor_for(status_item: &NSStatusItem, mtm: MainThreadMarker) -> MenuBarAnchor {
+        const FALLBACK_CENTER_X: f32 = 1100.0;
+        const FALLBACK_BOTTOM_Y: f32 = 28.0;
+        const FALLBACK_SCREEN_WIDTH: f32 = 1440.0;
+        const HALF: f64 = 2.0;
+
+        let main_screen = NSScreen::mainScreen(mtm);
+        let screen_frame = main_screen.map(|s| s.frame());
+        let primary_height = screen_frame.map_or(FALLBACK_SCREEN_WIDTH as f64, |f| f.size.height);
+        let screen_width = screen_frame.map_or(FALLBACK_SCREEN_WIDTH, |f| f.size.width as f32);
+
+        if let Some(button) = status_item.button(mtm)
+            && let Some(window) = button.window()
+        {
+            let frame = window.frame();
+            let center_x = (frame.origin.x + frame.size.width / HALF) as f32;
+            let bottom_y = (primary_height - frame.origin.y).max(0.0) as f32;
+            return MenuBarAnchor {
+                center_x,
+                bottom_y,
+                screen_width,
+            };
+        }
+
+        MenuBarAnchor {
+            center_x: FALLBACK_CENTER_X,
+            bottom_y: FALLBACK_BOTTOM_Y,
+            screen_width,
+        }
+    }
+
+    pub struct MenuBarPopoverButton {
+        item: Retained<NSStatusItem>,
+        _target: Retained<Target>,
+    }
+
+    impl MenuBarPopoverButton {
+        pub fn new(
+            symbol: &str,
+            tooltip: &str,
+            on_click: impl Fn(MenuBarAnchor, &mut App) + 'static,
+            cx: &mut App,
+        ) -> anyhow::Result<Self> {
+            let mtm = MainThreadMarker::new().context("menu bar runs on the main thread")?;
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            )
+            .with_context(|| format!("no SF Symbol named {symbol}"))?;
+            let item =
+                NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+            let button = item.button(mtm).context("status item has no button")?;
+            button.setImage(Some(&image));
+            button.setToolTip(Some(&NSString::from_str(tooltip)));
+            let target = Target::new(
+                ClickIvars {
+                    app: cx.to_async(),
+                    on_click: Rc::new(on_click),
+                    status_item: item.clone(),
+                },
+                mtm,
+            );
+            // SAFETY: Target implements `menuBarIconClicked:` and is kept alive by `self`.
+            unsafe {
+                button.setTarget(Some(&target));
+                button.setAction(Some(sel!(menuBarIconClicked:)));
+            }
+            Ok(Self {
+                item,
+                _target: target,
+            })
+        }
+    }
+
+    impl Drop for MenuBarPopoverButton {
+        fn drop(&mut self) {
+            NSStatusBar::systemStatusBar().removeStatusItem(&self.item);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod mac_menubar {
+    use gpui::App;
+
+    use super::MenuBarAnchor;
+
+    pub struct MenuBarPopoverButton;
+
+    impl MenuBarPopoverButton {
+        pub fn new(
+            _: &str,
+            _: &str,
+            _: impl Fn(MenuBarAnchor, &mut App) + 'static,
+            _: &mut App,
+        ) -> anyhow::Result<Self> {
+            anyhow::bail!("menu bar popover is macOS only")
+        }
+    }
+}
+
+pub use mac_menubar::MenuBarPopoverButton;
+
 #[cfg(test)]
 mod tests {
     use ely_gpui_component::theme::Platform;

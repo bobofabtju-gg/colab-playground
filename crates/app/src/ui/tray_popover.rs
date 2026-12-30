@@ -1,0 +1,595 @@
+//! Native-feeling macOS Control Center style blurred glass popover anchored below the menu bar
+//! icon. Shows live account & compute-unit balance, burn rate, ETA, active runtimes, port
+//! forwards, plugin runs and quick actions without needing to open the main window.
+
+use std::time::Duration;
+
+use colab_playground_core::{
+    backend::Runtime,
+    tunnel::{TunnelInfo, TunnelState},
+};
+use ely_gpui_component::{
+    primitives::{Icon, IconName},
+    theme::{ActiveTheme, IconSize, Mode},
+};
+use gpui::{
+    App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
+    white,
+};
+
+use crate::{
+    app, format,
+    i18n::{keys, tr, tr_args},
+    route::Route,
+    state::{AppState, Load, Overlay, RunPhase, runtime_label},
+    ui::metrics::{
+        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BORDER_ALPHA,
+        POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_GLASS_DARK_ALPHA,
+        POPOVER_GLASS_LIGHT_ALPHA, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT,
+        POPOVER_PILL_ALPHA, POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS, POPOVER_RADIUS,
+        POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA, POPOVER_WARNING_HEIGHT,
+    },
+};
+
+const SECONDS_PER_HOUR: f64 = 3600.0;
+const MAX_RUNTIMES_SHOWN: usize = 6;
+const MAX_FORWARDS_SHOWN: usize = 4;
+
+/// Estimates the ideal popover height from the current number of status rows so the entire
+/// summary fits cleanly without awkward empty gaps.
+pub fn preferred_height(state: &AppState) -> gpui::Pixels {
+    let runtime_rows = match state.runtimes() {
+        Load::Ready(view) if !view.runtimes.is_empty() => {
+            view.runtimes.len().min(MAX_RUNTIMES_SHOWN)
+        }
+        _ => 1,
+    };
+    let active_tunnels = state
+        .tunnels()
+        .filter(|t| !t.state.is_terminal())
+        .count()
+        .min(MAX_FORWARDS_SHOWN);
+    let plugin_rows = usize::from(state.plugin_run().is_some());
+    let extra_rows = (active_tunnels + plugin_rows).max(1);
+    let unmanaged = state
+        .usage()
+        .iter()
+        .map(|v| v.unmanaged_runtimes)
+        .sum::<u32>();
+
+    let mut height = POPOVER_BASE_HEIGHT + POPOVER_ROW_HEIGHT * ((runtime_rows + extra_rows) as f32);
+    if unmanaged > 0 {
+        height += POPOVER_WARNING_HEIGHT;
+    }
+    height.clamp(POPOVER_MIN_HEIGHT, POPOVER_MAX_HEIGHT)
+}
+
+pub struct TrayPopoverView {
+    state: Entity<AppState>,
+}
+
+impl TrayPopoverView {
+    pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |_, window, cx| {
+            if !window.is_window_active() {
+                window.remove_window();
+                cx.notify();
+            }
+        })
+        .detach();
+        Self { state }
+    }
+
+    fn open_route(&self, route: Option<Route>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(route) = route {
+            self.state.update(cx, |s, cx| s.navigate(route, cx));
+        }
+        window.remove_window();
+        app::show_main_window(cx);
+    }
+
+    fn refresh_now(&self, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            s.refresh_usage(true, cx);
+            s.load_runtimes(cx);
+        });
+    }
+
+    fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.remove_window();
+        self.state.update(cx, |s, cx| s.request_quit(cx));
+        if matches!(self.state.read(cx).overlay(), Some(Overlay::Quit(_))) {
+            app::show_main_window(cx);
+        }
+    }
+}
+
+impl Render for TrayPopoverView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let is_dark = theme.mode() == Mode::Dark;
+        let fg = theme.colors.fg;
+        let muted = theme.colors.fg_muted;
+        let accent = theme.colors.accent;
+        let warning = theme.colors.warning;
+        let danger = theme.colors.danger;
+        let success = theme.colors.success;
+
+        let glass_bg = if is_dark {
+            theme.colors.bg.opacity(POPOVER_GLASS_DARK_ALPHA)
+        } else {
+            theme.colors.bg.opacity(POPOVER_GLASS_LIGHT_ALPHA)
+        };
+        let border_color = fg.opacity(POPOVER_BORDER_ALPHA);
+        let divider_color = fg.opacity(POPOVER_DIVIDER_ALPHA);
+        let pill_bg = fg.opacity(POPOVER_PILL_ALPHA);
+        let pill_hover = fg.opacity(POPOVER_PILL_HOVER_ALPHA);
+        let row_hover = fg.opacity(POPOVER_ROW_HOVER_ALPHA);
+        let idle_badge = fg.opacity(POPOVER_BADGE_IDLE_ALPHA);
+
+        let state = self.state.read(cx);
+        let (summary_badge, subline_one, subline_two, unmanaged_count) = usage_header(state, cx);
+        let runtime_section = build_runtime_rows(state, cx);
+        let forward_plugin_rows = build_forward_plugin_rows(state, cx);
+        let runtimes_heading = match state.runtimes() {
+            Load::Ready(view) if !view.runtimes.is_empty() => tr_args(
+                cx,
+                keys::TRAY_RUNTIMES_HEADER,
+                &[("n", &view.runtimes.len().to_string())],
+            ),
+            _ => tr(cx, keys::NAV_SESSIONS),
+        };
+
+        let mut root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .rounded(POPOVER_RADIUS)
+            .bg(glass_bg)
+            .border_1()
+            .border_color(border_color)
+            .p_4()
+            .gap_3()
+            .text_color(fg)
+            .overflow_hidden();
+
+        // 1. Header: App Name (left) + Live Balance / Status (right), plus Account & Burn details.
+        let mut header = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr(cx, keys::APP_NAME)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child(summary_badge),
+                    ),
+            )
+            .child(div().text_xs().text_color(muted).child(subline_one));
+
+        if let Some(line_two) = subline_two {
+            header = header.child(div().text_xs().text_color(muted).child(line_two));
+        }
+        if unmanaged_count > 0 {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(warning)
+                    .child(tr_args(
+                        cx,
+                        keys::TRAY_UNMANAGED_WARNING,
+                        &[("n", &unmanaged_count.to_string())],
+                    )),
+            );
+        }
+
+        // 2. Full-width pill action button (mirrors macOS Battery "Charge to Full Now").
+        let refresh_pill = div()
+            .id("popover-refresh-pill")
+            .w_full()
+            .rounded(POPOVER_PILL_RADIUS)
+            .bg(pill_bg)
+            .hover(move |s| s.bg(pill_hover))
+            .cursor_pointer()
+            .px_3()
+            .py_1p5()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .child(tr(cx, keys::TRAY_REFRESH))
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
+
+        // 3. Runtimes section with circular icon badges.
+        let mut runtimes_box = div().flex().flex_col().gap_1p5().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(runtimes_heading),
+        );
+
+        for (idx, row) in runtime_section.into_iter().enumerate() {
+            let badge_bg = match row.tone {
+                RowTone::Active => accent,
+                RowTone::Warning => warning,
+                RowTone::Danger => danger,
+                RowTone::Success => success,
+                RowTone::Idle => idle_badge,
+            };
+            let icon_fg = match row.tone {
+                RowTone::Idle => muted,
+                _ => white(),
+            };
+            let route = row.route;
+            runtimes_box = runtimes_box.child(
+                div()
+                    .id(("popover-rt", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .rounded_md()
+                    .px_1p5()
+                    .py_1()
+                    .hover(move |s| s.bg(row_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_route(Some(route), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(POPOVER_ICON_CIRCLE)
+                            .rounded(POPOVER_PILL_RADIUS)
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                Icon::new(row.icon)
+                                    .size(IconSize::Sm)
+                                    .color(icon_fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(row.title),
+                            )
+                            .when_some(row.subtitle, |el, sub| {
+                                el.child(div().text_xs().text_color(muted).truncate().child(sub))
+                            }),
+                    ),
+            );
+        }
+
+        // 4. Forwards & Plugins section.
+        let mut extras_box = div().flex().flex_col().gap_1p5();
+        for (idx, row) in forward_plugin_rows.into_iter().enumerate() {
+            let badge_bg = match row.tone {
+                RowTone::Active => accent,
+                RowTone::Warning => warning,
+                RowTone::Danger => danger,
+                RowTone::Success => success,
+                RowTone::Idle => idle_badge,
+            };
+            let icon_fg = match row.tone {
+                RowTone::Idle => muted,
+                _ => white(),
+            };
+            let route = row.route;
+            extras_box = extras_box.child(
+                div()
+                    .id(("popover-extra", idx))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .rounded_md()
+                    .px_1p5()
+                    .py_1()
+                    .hover(move |s| s.bg(row_hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_route(Some(route), window, cx);
+                    }))
+                    .child(
+                        div()
+                            .size(POPOVER_ICON_CIRCLE)
+                            .rounded(POPOVER_PILL_RADIUS)
+                            .bg(badge_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(
+                                Icon::new(row.icon)
+                                    .size(IconSize::Sm)
+                                    .color(icon_fg),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(row.title),
+                    ),
+            );
+        }
+
+        // 5. Footer: Open Main Window (left) & Quit (right).
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .id("popover-open-main")
+                    .rounded_md()
+                    .px_1p5()
+                    .py_1()
+                    .hover(move |s| s.bg(row_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr(cx, keys::TRAY_OPEN))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_route(None, window, cx);
+                    })),
+            )
+            .child(
+                div()
+                    .id("popover-quit")
+                    .rounded_md()
+                    .px_1p5()
+                    .py_1()
+                    .hover(move |s| s.bg(row_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(tr(cx, keys::MENU_QUIT))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.request_quit(window, cx);
+                    })),
+            );
+
+        let divider = || div().w_full().h(POPOVER_DIVIDER_HEIGHT).bg(divider_color);
+
+        root = root
+            .child(header)
+            .child(refresh_pill)
+            .child(divider())
+            .child(runtimes_box)
+            .child(divider())
+            .child(extras_box)
+            .child(divider())
+            .child(footer);
+
+        root
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RowTone {
+    Active,
+    Success,
+    Warning,
+    Danger,
+    Idle,
+}
+
+struct PopoverRow {
+    icon: IconName,
+    tone: RowTone,
+    title: SharedString,
+    subtitle: Option<SharedString>,
+    route: Route,
+}
+
+fn usage_header(state: &AppState, cx: &App) -> (SharedString, SharedString, Option<SharedString>, u32) {
+    let summary = state.usage_summary();
+    let badge = if summary.known == 0 {
+        tr(cx, keys::TRAY_USAGE_UNKNOWN)
+    } else if summary.rate_cu_per_hour > 0.0 {
+        let bal = format::cu(cx, summary.balance_cu);
+        let rate = format::cu_rate(cx, summary.rate_cu_per_hour);
+        format!("{bal} · {rate}").into()
+    } else {
+        format::cu(cx, summary.balance_cu)
+    };
+
+    let account = match state.active_email() {
+        Some(email) => tr_args(cx, keys::TRAY_ACCOUNT, &[("email", &email)]),
+        None => tr(cx, keys::TRAY_ACCOUNT_NONE),
+    };
+
+    let mut details = Vec::new();
+    if summary.known > 0 {
+        if summary.rate_cu_per_hour > 0.0 {
+            let eta_secs =
+                (summary.balance_cu / summary.rate_cu_per_hour * SECONDS_PER_HOUR).max(0.0);
+            if eta_secs.is_finite() {
+                let eta_text =
+                    format::approx(cx, &format::duration(cx, Duration::from_secs_f64(eta_secs)));
+                details.push(tr_args(cx, keys::TRAY_USAGE_ETA, &[("eta", &eta_text)]).to_string());
+            }
+        } else {
+            let bal = format::cu(cx, summary.balance_cu);
+            details.push(tr_args(cx, keys::TRAY_USAGE_IDLE, &[("balance", &bal)]).to_string());
+        }
+        if summary.stale {
+            details.push(tr(cx, keys::TRAY_USAGE_STALE).to_string());
+        }
+        if summary.unknown > 0 {
+            details.push(
+                tr_args(
+                    cx,
+                    keys::TRAY_USAGE_UNCOUNTED,
+                    &[("n", &summary.unknown.to_string())],
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    let second_line = (!details.is_empty()).then(|| details.join(" · ").into());
+    let unmanaged: u32 = state.usage().iter().map(|v| v.unmanaged_runtimes).sum();
+    (badge, account, second_line, unmanaged)
+}
+
+fn build_runtime_rows(state: &AppState, cx: &App) -> Vec<PopoverRow> {
+    match state.runtimes() {
+        Load::Idle | Load::Loading => vec![PopoverRow {
+            icon: IconName::Server,
+            tone: RowTone::Idle,
+            title: tr(cx, keys::TRAY_RUNTIMES_LOADING),
+            subtitle: None,
+            route: Route::Sessions,
+        }],
+        Load::Failed(_) => vec![PopoverRow {
+            icon: IconName::Server,
+            tone: RowTone::Danger,
+            title: tr(cx, keys::TRAY_RUNTIMES_ERROR),
+            subtitle: None,
+            route: Route::Sessions,
+        }],
+        Load::Ready(view) if view.runtimes.is_empty() => vec![PopoverRow {
+            icon: IconName::Server,
+            tone: RowTone::Idle,
+            title: tr(cx, keys::TRAY_RUNTIMES_NONE),
+            subtitle: None,
+            route: Route::Sessions,
+        }],
+        Load::Ready(view) => {
+            let now = state.sessions_now();
+            view.runtimes
+                .iter()
+                .take(MAX_RUNTIMES_SHOWN)
+                .map(|runtime| runtime_row(runtime, now, cx))
+                .collect()
+        }
+    }
+}
+
+fn runtime_row(
+    runtime: &Runtime,
+    now: Option<std::time::SystemTime>,
+    cx: &App,
+) -> PopoverRow {
+    let label = runtime_label(runtime);
+    let title: SharedString = if label == runtime.hardware {
+        label.into()
+    } else {
+        format!("{label} ({})", runtime.hardware).into()
+    };
+
+    let mut meta = Vec::new();
+    if let Some(region) = runtime.region.as_deref() {
+        meta.push(region.to_owned());
+    }
+    if let Some(rate) = runtime.estimated_rate_cu_per_hour
+        && rate > 0.0
+    {
+        meta.push(format::approx(cx, &format::cu_rate(cx, rate)).to_string());
+    }
+    if let (Some(stop_at), Some(now)) = (runtime.auto_stop_at, now) {
+        let remaining = stop_at.duration_since(now).unwrap_or_default();
+        let dur = format::duration(cx, remaining);
+        meta.push(tr_args(cx, keys::TRAY_RUNTIME_AUTO_STOP, &[("duration", &dur)]).to_string());
+    } else if !runtime.managed {
+        meta.push(tr(cx, keys::TRAY_RUNTIME_EXTERNAL).to_string());
+    }
+
+    PopoverRow {
+        icon: IconName::Server,
+        tone: if runtime.managed {
+            RowTone::Active
+        } else {
+            RowTone::Warning
+        },
+        title,
+        subtitle: (!meta.is_empty()).then(|| meta.join(" · ").into()),
+        route: Route::Sessions,
+    }
+}
+
+fn build_forward_plugin_rows(state: &AppState, cx: &App) -> Vec<PopoverRow> {
+    let active_tunnels: Vec<&TunnelInfo> = state
+        .tunnels()
+        .filter(|t| !t.state.is_terminal())
+        .collect();
+    let plugin_run = state.plugin_run();
+
+    if active_tunnels.is_empty() && plugin_run.is_none() {
+        return vec![PopoverRow {
+            icon: IconName::Puzzle,
+            tone: RowTone::Idle,
+            title: tr(cx, keys::TRAY_FORWARDS_PLUGINS_IDLE),
+            subtitle: None,
+            route: Route::Sessions,
+        }];
+    }
+
+    let mut rows = Vec::new();
+    for tunnel in active_tunnels.into_iter().take(MAX_FORWARDS_SHOWN) {
+        let (key, tone) = match tunnel.state {
+            TunnelState::Up => (keys::TRAY_FORWARD_UP, RowTone::Success),
+            TunnelState::Starting => (keys::TRAY_FORWARD_STARTING, RowTone::Active),
+            TunnelState::Reconnecting { .. } => (keys::TRAY_FORWARD_RECONNECTING, RowTone::Warning),
+            TunnelState::Failed { .. } | TunnelState::Stopped => continue,
+        };
+        rows.push(PopoverRow {
+            icon: IconName::LayoutDashboard,
+            tone,
+            title: tr_args(
+                cx,
+                key,
+                &[
+                    ("local", &tunnel.spec.local_port.to_string()),
+                    ("remote", &tunnel.spec.remote_port.to_string()),
+                ],
+            ),
+            subtitle: None,
+            route: Route::Sessions,
+        });
+    }
+
+    if let Some(run) = plugin_run {
+        let (key, tone) = match &run.phase {
+            RunPhase::Running => (keys::TRAY_PLUGIN_RUNNING, RowTone::Active),
+            RunPhase::Ready(_) => (keys::TRAY_PLUGIN_READY, RowTone::Success),
+            RunPhase::Failed(_) => (keys::TRAY_PLUGIN_FAILED, RowTone::Danger),
+            RunPhase::Cancelled => (keys::TRAY_PLUGIN_CANCELLED, RowTone::Idle),
+        };
+        rows.push(PopoverRow {
+            icon: IconName::Puzzle,
+            tone,
+            title: tr_args(cx, key, &[("name", &run.plugin)]),
+            subtitle: None,
+            route: Route::Plugins,
+        });
+    }
+
+    rows
+}

@@ -1,7 +1,7 @@
-//! The icon in the system tray (the menu bar on macOS), whose menu shows live status across
-//! accounts, compute-unit usage, active runtimes, port forwards and plugin runs, plus quick
-//! actions to refresh, open any page or quit. It shows while the setting to close into the tray
-//! is on, so a window closed into the tray always has a way back.
+//! The icon in the system tray (the menu bar on macOS).
+//! On macOS, clicking the menu bar icon toggles a blurred Control Center style popover showing
+//! live account, compute-unit, runtime, port-forward and plugin status. On Windows and Linux,
+//! clicking opens a live-synced native tray menu with the same information.
 
 use std::time::Duration;
 
@@ -10,24 +10,33 @@ use colab_playground_core::{
     tunnel::{TunnelInfo, TunnelState},
 };
 use ely_gpui_component::desktop::{TrayIcon, TrayItem, TrayLook};
-use gpui::{App, Entity, Global, SharedString};
+use gpui::{
+    App, AppContext, Bounds, Entity, Global, SharedString, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, point, px, size,
+};
 
 use crate::{
     app, format,
     i18n::{Language, keys, tr, tr_args},
-    platform,
+    platform::{self, MenuBarAnchor, MenuBarPopoverButton},
     route::Route,
     state::{AppState, Load, Overlay, RunPhase, TrayStatus, runtime_label},
+    ui::{
+        metrics::{POPOVER_SCREEN_MARGIN, POPOVER_TOP_GAP, POPOVER_WIDTH},
+        tray_popover::{TrayPopoverView, preferred_height},
+    },
 };
 
 /// The menu bar's symbol on macOS: the bolt of the app's icon.
 const SYMBOL: &str = "bolt.fill";
 /// Seconds in one hour, used to turn a balance and burn rate into an ETA duration.
 const SECONDS_PER_HOUR: f64 = 3600.0;
-/// Maximum active runtimes listed individually before the menu truncates.
+/// Maximum active runtimes listed individually before the native menu truncates.
 const MAX_RUNTIMES_SHOWN: usize = 8;
-/// Maximum active port forwards listed individually before the menu truncates.
+/// Maximum active port forwards listed individually before the native menu truncates.
 const MAX_FORWARDS_SHOWN: usize = 6;
+/// Half divisor used to center the popover horizontally beneath the menu bar icon.
+const HALF: f32 = 2.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
@@ -53,15 +62,21 @@ struct Snapshot {
 
 #[derive(Default)]
 struct Tray {
+    /// macOS status bar button that toggles the blurred glass popover.
+    menubar_button: Option<MenuBarPopoverButton>,
+    /// Currently open macOS blurred popover window, if any.
+    popover: Option<WindowHandle<TrayPopoverView>>,
+    /// Language the macOS status bar button tooltip was built with.
+    menubar_language: Option<Language>,
+    /// Non-macOS native tray icon + menu.
     icon: Option<TrayIcon>,
-    /// The last rendered menu snapshot. Rebuilding the native menu only when this changes avoids
-    /// flickering the status item on unrelated state updates.
+    /// The last rendered non-macOS menu snapshot.
     shown: Option<Snapshot>,
 }
 
 impl Global for Tray {}
 
-/// Shows the icon while the setting asks for it, and keeps its status menu synced with state.
+/// Shows the icon while the setting asks for it, and keeps its status synced with state.
 pub fn install(state: &Entity<AppState>, cx: &mut App) {
     cx.set_global(Tray::default());
     // Windows keeps showing an icon its program left behind until the pointer passes over it.
@@ -75,6 +90,114 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
 }
 
 fn sync(state: &Entity<AppState>, cx: &mut App) {
+    if platform::supports_menubar_popover() {
+        sync_menubar_popover(state, cx);
+    } else {
+        sync_native_menu(state, cx);
+    }
+}
+
+fn sync_menubar_popover(state: &Entity<AppState>, cx: &mut App) {
+    let wanted = {
+        let s = state.read(cx);
+        s.close_to_tray_setting().then_some(s.language())
+    };
+    match cx.try_global::<Tray>() {
+        Some(tray) if tray.menubar_language != wanted => {}
+        _ => return,
+    }
+    close_popover(cx);
+    cx.global_mut::<Tray>().menubar_button = None;
+    let tooltip = tr(cx, keys::APP_NAME);
+    let button = wanted.and_then(|_| {
+        match MenuBarPopoverButton::new(SYMBOL, &tooltip, toggle_popover, cx) {
+            Ok(button) => Some(button),
+            Err(error) => {
+                log::warn!("tray: no menu bar button, so closing the window quits: {error:#}");
+                None
+            }
+        }
+    });
+    let status = match (&button, wanted) {
+        (Some(_), _) => TrayStatus::Shown,
+        (None, Some(_)) => TrayStatus::Unavailable,
+        (None, None) => TrayStatus::Absent,
+    };
+    let tray = cx.global_mut::<Tray>();
+    tray.menubar_button = button;
+    tray.menubar_language = wanted;
+    state.update(cx, |state, cx| state.set_tray_status(status, cx));
+}
+
+fn close_popover(cx: &mut App) {
+    if !cx.has_global::<Tray>() {
+        return;
+    }
+    let handle = cx.global_mut::<Tray>().popover.take();
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
+fn toggle_popover(anchor: MenuBarAnchor, cx: &mut App) {
+    // If a popover is already open, clicking the menu bar icon again dismisses it.
+    if cx.has_global::<Tray>()
+        && let Some(handle) = cx.global_mut::<Tray>().popover.take()
+        && handle
+            .update(cx, |_, window, _| window.remove_window())
+            .is_ok()
+    {
+        return;
+    }
+
+    let Some(state) = AppState::try_global(cx) else {
+        return;
+    };
+    let height = preferred_height(state.read(cx));
+    let width_f = f32::from(POPOVER_WIDTH);
+    let margin_f = f32::from(POPOVER_SCREEN_MARGIN);
+    let max_x = (anchor.screen_width - width_f - margin_f).max(margin_f);
+    let x = (anchor.center_x - width_f / HALF).clamp(margin_f, max_x);
+    let y = anchor.bottom_y + f32::from(POPOVER_TOP_GAP);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+            point(px(x), px(y)),
+            size(POPOVER_WIDTH, height),
+        ))),
+        titlebar: None,
+        focus: true,
+        show: true,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Blurred,
+        ..Default::default()
+    };
+
+    let opening = cx.open_window(options, move |window, cx| {
+        cx.new(|cx| TrayPopoverView::new(state, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        cx.update(|cx| match opened {
+            Ok(handle) => {
+                if cx.has_global::<Tray>() {
+                    cx.global_mut::<Tray>().popover = Some(handle);
+                }
+                cx.activate(true);
+            }
+            Err(error) => {
+                log::warn!("tray: failed to open blurred popover: {error:#}");
+                app::show_main_window(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn sync_native_menu(state: &Entity<AppState>, cx: &mut App) {
     let wanted = {
         let s = state.read(cx);
         s.close_to_tray_setting().then(|| Snapshot {
@@ -87,7 +210,6 @@ fn sync(state: &Entity<AppState>, cx: &mut App) {
         // Up to date, or quitting.
         _ => return,
     }
-    // Drop the old status item before creating the updated one.
     cx.global_mut::<Tray>().icon = None;
     let icon = wanted.as_ref().and_then(|snapshot| {
         let menu_items = to_tray_items(&snapshot.entries);
@@ -96,7 +218,6 @@ fn sync(state: &Entity<AppState>, cx: &mut App) {
                 log::warn!("tray: no icon, so closing the window quits: {error:#}");
                 None
             }
-            // Linux can take an icon that no tray shows, which is no way back to the window.
             Ok(_) if !platform::tray_shows_icons() => {
                 log::warn!("tray: no tray shows the icon, so closing the window quits");
                 None
@@ -133,19 +254,14 @@ fn to_tray_items(entries: &[Entry]) -> Vec<TrayItem> {
         .collect()
 }
 
-/// Builds the full status menu top to bottom. Index 0 is always Open so that a left click on
-/// Windows/Linux still brings up the main window.
 fn build_entries(state: &AppState, cx: &App) -> Vec<Entry> {
     let mut entries = Vec::new();
-
-    // Index 0: Open main window.
     entries.push(Entry::Item {
         label: tr(cx, keys::TRAY_OPEN),
         action: Action::Open(None),
     });
     entries.push(Entry::Separator);
 
-    // Section 1: Active account & compute-unit usage summary.
     let account_label = match state.active_email() {
         Some(email) => tr_args(cx, keys::TRAY_ACCOUNT, &[("email", &email)]),
         None => tr(cx, keys::TRAY_ACCOUNT_NONE),
@@ -159,11 +275,7 @@ fn build_entries(state: &AppState, cx: &App) -> Vec<Entry> {
         action: Action::Open(Some(Route::Overview)),
     });
 
-    let unmanaged_count: u32 = state
-        .usage()
-        .iter()
-        .map(|view| view.unmanaged_runtimes)
-        .sum();
+    let unmanaged_count: u32 = state.usage().iter().map(|v| v.unmanaged_runtimes).sum();
     if unmanaged_count > 0 {
         entries.push(Entry::Item {
             label: tr_args(
@@ -176,18 +288,10 @@ fn build_entries(state: &AppState, cx: &App) -> Vec<Entry> {
     }
 
     entries.push(Entry::Separator);
-
-    // Section 2: Active Colab runtimes.
     push_runtime_entries(&mut entries, state, cx);
-
     entries.push(Entry::Separator);
-
-    // Section 3: Active port forwards & plugin run status.
     push_forwards_and_plugin_entries(&mut entries, state, cx);
-
     entries.push(Entry::Separator);
-
-    // Section 4: Quick actions (Refresh / Quit).
     entries.push(Entry::Item {
         label: tr(cx, keys::TRAY_REFRESH),
         action: Action::Refresh,
@@ -220,7 +324,8 @@ fn format_usage_line(state: &AppState, cx: &App) -> SharedString {
         );
         let eta_secs = (summary.balance_cu / summary.rate_cu_per_hour * SECONDS_PER_HOUR).max(0.0);
         if eta_secs.is_finite() {
-            let eta_text = format::approx(cx, &format::duration(cx, Duration::from_secs_f64(eta_secs)));
+            let eta_text =
+                format::approx(cx, &format::duration(cx, Duration::from_secs_f64(eta_secs)));
             parts.push(tr_args(cx, keys::TRAY_USAGE_ETA, &[("eta", &eta_text)]).to_string());
         }
     } else {
@@ -301,8 +406,7 @@ fn format_runtime_line(
     if let Some(rate) = runtime.estimated_rate_cu_per_hour
         && rate > 0.0
     {
-        let rate_text = format::approx(cx, &format::cu_rate(cx, rate));
-        parts.push(rate_text.to_string());
+        parts.push(format::approx(cx, &format::cu_rate(cx, rate)).to_string());
     }
 
     if let (Some(stop_at), Some(now)) = (runtime.auto_stop_at, now) {
@@ -399,7 +503,6 @@ fn pick(index: usize, cx: &mut App) {
                 return;
             };
             state.update(cx, |state, cx| state.request_quit(cx));
-            // The prompt asks in the window: bring it up, from behind other windows too.
             if matches!(state.read(cx).overlay(), Some(Overlay::Quit(_))) {
                 app::show_main_window(cx);
             }

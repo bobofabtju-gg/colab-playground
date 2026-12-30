@@ -11,6 +11,27 @@ use gpui::{Pixels, Rems, Size, px, rems, size};
 pub const WINDOW_SIZE: Size<Pixels> = size(px(1180.0), px(780.0));
 pub const WINDOW_MIN_SIZE: Size<Pixels> = size(px(880.0), px(560.0));
 
+pub const POPOVER_WIDTH: Pixels = px(328.0);
+pub const POPOVER_MAX_HEIGHT: Pixels = px(480.0);
+pub const POPOVER_MIN_HEIGHT: Pixels = px(290.0);
+pub const POPOVER_BASE_HEIGHT: Pixels = px(252.0);
+pub const POPOVER_ROW_HEIGHT: Pixels = px(42.0);
+pub const POPOVER_WARNING_HEIGHT: Pixels = px(30.0);
+pub const POPOVER_RADIUS: Pixels = px(18.0);
+pub const POPOVER_PILL_RADIUS: Pixels = px(999.0);
+pub const POPOVER_TOP_GAP: Pixels = px(6.0);
+pub const POPOVER_SCREEN_MARGIN: Pixels = px(12.0);
+pub const POPOVER_ICON_CIRCLE: Pixels = px(26.0);
+pub const POPOVER_DIVIDER_HEIGHT: Pixels = px(1.0);
+pub const POPOVER_GLASS_LIGHT_ALPHA: f32 = 0.42;
+pub const POPOVER_GLASS_DARK_ALPHA: f32 = 0.38;
+pub const POPOVER_PILL_ALPHA: f32 = 0.16;
+pub const POPOVER_PILL_HOVER_ALPHA: f32 = 0.24;
+pub const POPOVER_ROW_HOVER_ALPHA: f32 = 0.10;
+pub const POPOVER_DIVIDER_ALPHA: f32 = 0.14;
+pub const POPOVER_BORDER_ALPHA: f32 = 0.22;
+pub const POPOVER_BADGE_IDLE_ALPHA: f32 = 0.16;
+
 pub const RUN_LOG_HEIGHT: Rems = rems(14.0);
 
 /// What a dialog keeps around its scrolling content: the window margin above and below, its

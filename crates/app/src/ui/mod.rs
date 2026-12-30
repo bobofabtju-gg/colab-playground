@@ -15,6 +15,7 @@ pub mod root;
 pub mod runtime_options;
 pub mod sidebar;
 pub mod titlebar;
+pub mod tray_popover;
 pub mod usage;
 
 use ely_gpui_component::forms::TextInput;
