@@ -1,6 +1,11 @@
-//! Native-feeling macOS Control Center style blurred glass popover anchored below the menu bar
-//! icon. Shows live account & compute-unit balance, burn rate, ETA, active runtimes, port
-//! forwards, plugin runs and quick actions without needing to open the main window.
+//! Apple HIG Control Center style translucent glass popover anchored directly beneath the
+//! macOS menu bar icon. Layout, typography, spacing and sections mirror macOS's native Battery
+//! menu bar dropdown:
+//! 1. Header: title (left) + live balance/rate (right), plus account & ETA sublines
+//! 2. Full-width pill action bar ("Refresh status now")
+//! 3. Section 1: Active Runtimes (with circular Apple-styled status badges)
+//! 4. Section 2: Port Forwards & Plugins (muted section header + compact rows)
+//! 5. Footer: Open Colab Playground & Quit
 
 use std::time::Duration;
 
@@ -14,8 +19,8 @@ use ely_gpui_component::{
 };
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _,
-    white,
+    SharedString, StatefulInteractiveElement, Styled, Window, black, div,
+    prelude::FluentBuilder as _, rgb, white,
 };
 
 use crate::{
@@ -24,16 +29,20 @@ use crate::{
     route::Route,
     state::{AppState, Load, Overlay, RunPhase, runtime_label},
     ui::metrics::{
-        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BORDER_ALPHA,
-        POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_GLASS_DARK_ALPHA,
-        POPOVER_GLASS_LIGHT_ALPHA, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT,
-        POPOVER_PILL_ALPHA, POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS, POPOVER_RADIUS,
-        POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA, POPOVER_WARNING_HEIGHT,
+        APPLE_BLUE_HEX, APPLE_GREEN_HEX, APPLE_ORANGE_HEX, APPLE_RED_HEX,
+        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE, POPOVER_BORDER_ALPHA,
+        POPOVER_CAPTION_SIZE, POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT,
+        POPOVER_GLASS_DARK_ALPHA, POPOVER_GLASS_LIGHT_ALPHA, POPOVER_ICON_CIRCLE,
+        POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT, POPOVER_PADDING_X, POPOVER_PADDING_Y,
+        POPOVER_PILL_ALPHA, POPOVER_PILL_HEIGHT, POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS,
+        POPOVER_RADIUS, POPOVER_ROW_GAP, POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA,
+        POPOVER_SECTION_GAP, POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE,
+        POPOVER_TITLE_SIZE, POPOVER_WARNING_HEIGHT,
     },
 };
 
 const SECONDS_PER_HOUR: f64 = 3600.0;
-const MAX_RUNTIMES_SHOWN: usize = 6;
+const MAX_RUNTIMES_SHOWN: usize = 5;
 const MAX_FORWARDS_SHOWN: usize = 4;
 
 /// Estimates the ideal popover height from the current number of status rows so the entire
@@ -112,22 +121,29 @@ impl Render for TrayPopoverView {
         let is_dark = theme.mode() == Mode::Dark;
         let fg = theme.colors.fg;
         let muted = theme.colors.fg_muted;
-        let accent = theme.colors.accent;
-        let warning = theme.colors.warning;
-        let danger = theme.colors.danger;
-        let success = theme.colors.success;
 
-        let glass_bg = if is_dark {
-            theme.colors.bg.opacity(POPOVER_GLASS_DARK_ALPHA)
+        // Ultra-subtle tint over macOS's native NSVisualEffectView so the behind-window blur
+        // stays crystal-clear like macOS Control Center / Battery dropdown.
+        let glass_tint = if is_dark {
+            black().opacity(POPOVER_GLASS_DARK_ALPHA)
         } else {
-            theme.colors.bg.opacity(POPOVER_GLASS_LIGHT_ALPHA)
+            white().opacity(POPOVER_GLASS_LIGHT_ALPHA)
         };
-        let border_color = fg.opacity(POPOVER_BORDER_ALPHA);
+        let border_color = if is_dark {
+            white().opacity(POPOVER_BORDER_ALPHA)
+        } else {
+            black().opacity(POPOVER_DIVIDER_ALPHA)
+        };
         let divider_color = fg.opacity(POPOVER_DIVIDER_ALPHA);
         let pill_bg = fg.opacity(POPOVER_PILL_ALPHA);
         let pill_hover = fg.opacity(POPOVER_PILL_HOVER_ALPHA);
         let row_hover = fg.opacity(POPOVER_ROW_HOVER_ALPHA);
         let idle_badge = fg.opacity(POPOVER_BADGE_IDLE_ALPHA);
+
+        let apple_blue = rgb(APPLE_BLUE_HEX);
+        let apple_orange = rgb(APPLE_ORANGE_HEX);
+        let apple_green = rgb(APPLE_GREEN_HEX);
+        let apple_red = rgb(APPLE_RED_HEX);
 
         let state = self.state.read(cx);
         let (summary_badge, subline_one, subline_two, unmanaged_count) = usage_header(state, cx);
@@ -141,55 +157,71 @@ impl Render for TrayPopoverView {
             ),
             _ => tr(cx, keys::NAV_SESSIONS),
         };
+        let extras_heading = tr(cx, keys::NAV_PLUGINS);
 
         let mut root = div()
             .size_full()
             .flex()
             .flex_col()
             .rounded(POPOVER_RADIUS)
-            .bg(glass_bg)
+            .bg(glass_tint)
             .border_1()
             .border_color(border_color)
-            .p_4()
-            .gap_3()
+            .px(POPOVER_PADDING_X)
+            .py(POPOVER_PADDING_Y)
+            .gap(POPOVER_SECTION_GAP)
             .text_color(fg)
             .overflow_hidden();
 
-        // 1. Header: App Name (left) + Live Balance / Status (right), plus Account & Burn details.
+        // 1. Header (mirrors "Battery | On Hold: 80%" + 2 compact sublines).
         let mut header = div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0p5()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .mb_0p5()
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(POPOVER_TITLE_SIZE)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tr(cx, keys::APP_NAME)),
                     )
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(POPOVER_TITLE_SIZE)
                             .text_color(muted)
                             .child(summary_badge),
                     ),
             )
-            .child(div().text_xs().text_color(muted).child(subline_one));
+            .child(
+                div()
+                    .text_size(POPOVER_CAPTION_SIZE)
+                    .text_color(muted)
+                    .truncate()
+                    .child(subline_one),
+            );
 
         if let Some(line_two) = subline_two {
-            header = header.child(div().text_xs().text_color(muted).child(line_two));
+            header = header.child(
+                div()
+                    .text_size(POPOVER_CAPTION_SIZE)
+                    .text_color(muted)
+                    .truncate()
+                    .child(line_two),
+            );
         }
         if unmanaged_count > 0 {
             header = header.child(
                 div()
-                    .text_xs()
+                    .text_size(POPOVER_CAPTION_SIZE)
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(warning)
+                    .text_color(apple_orange)
+                    .truncate()
                     .child(tr_args(
                         cx,
                         keys::TRAY_UNMANAGED_WARNING,
@@ -198,40 +230,40 @@ impl Render for TrayPopoverView {
             );
         }
 
-        // 2. Full-width pill action button (mirrors macOS Battery "Charge to Full Now").
+        // 2. Full-width pill bar (mirrors "Charge to Full Now").
         let refresh_pill = div()
             .id("popover-refresh-pill")
             .w_full()
+            .h(POPOVER_PILL_HEIGHT)
+            .flex()
+            .items_center()
             .rounded(POPOVER_PILL_RADIUS)
             .bg(pill_bg)
             .hover(move |s| s.bg(pill_hover))
             .cursor_pointer()
             .px_3()
-            .py_1p5()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
+            .text_size(POPOVER_BODY_SIZE)
             .child(tr(cx, keys::TRAY_REFRESH))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
 
-        // 3. Runtimes section with circular icon badges.
-        let mut runtimes_box = div().flex().flex_col().gap_1p5().child(
+        // 3. Section 1: Runtimes (mirrors "Energy Mode" with circular icon badges).
+        let mut runtimes_box = div().flex().flex_col().gap(POPOVER_ROW_GAP).child(
             div()
-                .text_xs()
+                .text_size(POPOVER_CAPTION_SIZE)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
                 .child(runtimes_heading),
         );
 
         for (idx, row) in runtime_section.into_iter().enumerate() {
             let badge_bg = match row.tone {
-                RowTone::Active => accent,
-                RowTone::Warning => warning,
-                RowTone::Danger => danger,
-                RowTone::Success => success,
+                RowTone::Active => apple_blue.into(),
+                RowTone::Warning => apple_orange.into(),
+                RowTone::Danger => apple_red.into(),
+                RowTone::Success => apple_green.into(),
                 RowTone::Idle => idle_badge,
             };
             let icon_fg = match row.tone {
-                RowTone::Idle => muted,
+                RowTone::Idle => fg,
                 _ => white(),
             };
             let route = row.route;
@@ -242,8 +274,8 @@ impl Render for TrayPopoverView {
                     .items_center()
                     .gap_2p5()
                     .rounded_md()
-                    .px_1p5()
-                    .py_1()
+                    .px_1()
+                    .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -258,11 +290,7 @@ impl Render for TrayPopoverView {
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
-                            .child(
-                                Icon::new(row.icon)
-                                    .size(IconSize::Sm)
-                                    .color(icon_fg),
-                            ),
+                            .child(Icon::new(row.icon).size(IconSize::Sm).color(icon_fg)),
                     )
                     .child(
                         div()
@@ -271,26 +299,37 @@ impl Render for TrayPopoverView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(POPOVER_BODY_SIZE)
                                     .truncate()
                                     .child(row.title),
                             )
                             .when_some(row.subtitle, |el, sub| {
-                                el.child(div().text_xs().text_color(muted).truncate().child(sub))
+                                el.child(
+                                    div()
+                                        .text_size(POPOVER_SUBCAPTION_SIZE)
+                                        .text_color(muted)
+                                        .truncate()
+                                        .child(sub),
+                                )
                             }),
                     ),
             );
         }
 
-        // 4. Forwards & Plugins section.
-        let mut extras_box = div().flex().flex_col().gap_1p5();
+        // 4. Section 2: Forwards & Plugins (mirrors "Using Significant Energy").
+        let mut extras_box = div().flex().flex_col().gap(POPOVER_ROW_GAP).child(
+            div()
+                .text_size(POPOVER_CAPTION_SIZE)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(muted)
+                .child(extras_heading),
+        );
         for (idx, row) in forward_plugin_rows.into_iter().enumerate() {
             let badge_bg = match row.tone {
-                RowTone::Active => accent,
-                RowTone::Warning => warning,
-                RowTone::Danger => danger,
-                RowTone::Success => success,
+                RowTone::Active => apple_blue.into(),
+                RowTone::Warning => apple_orange.into(),
+                RowTone::Danger => apple_red.into(),
+                RowTone::Success => apple_green.into(),
                 RowTone::Idle => idle_badge,
             };
             let icon_fg = match row.tone {
@@ -305,8 +344,8 @@ impl Render for TrayPopoverView {
                     .items_center()
                     .gap_2p5()
                     .rounded_md()
-                    .px_1p5()
-                    .py_1()
+                    .px_1()
+                    .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -314,30 +353,25 @@ impl Render for TrayPopoverView {
                     }))
                     .child(
                         div()
-                            .size(POPOVER_ICON_CIRCLE)
-                            .rounded(POPOVER_PILL_RADIUS)
+                            .size(POPOVER_SMALL_ICON_CIRCLE)
+                            .rounded_md()
                             .bg(badge_bg)
                             .flex()
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
-                            .child(
-                                Icon::new(row.icon)
-                                    .size(IconSize::Sm)
-                                    .color(icon_fg),
-                            ),
+                            .child(Icon::new(row.icon).size(IconSize::Sm).color(icon_fg)),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(POPOVER_BODY_SIZE)
                             .truncate()
                             .child(row.title),
                     ),
             );
         }
 
-        // 5. Footer: Open Main Window (left) & Quit (right).
+        // 5. Footer (mirrors "Battery Settings…").
         let footer = div()
             .flex()
             .items_center()
@@ -347,12 +381,11 @@ impl Render for TrayPopoverView {
                 div()
                     .id("popover-open-main")
                     .rounded_md()
-                    .px_1p5()
-                    .py_1()
+                    .px_1()
+                    .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(POPOVER_BODY_SIZE)
                     .child(tr(cx, keys::TRAY_OPEN))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_route(None, window, cx);
@@ -362,11 +395,11 @@ impl Render for TrayPopoverView {
                 div()
                     .id("popover-quit")
                     .rounded_md()
-                    .px_1p5()
-                    .py_1()
+                    .px_1()
+                    .py_0p5()
                     .hover(move |s| s.bg(row_hover))
                     .cursor_pointer()
-                    .text_xs()
+                    .text_size(POPOVER_BODY_SIZE)
                     .text_color(muted)
                     .child(tr(cx, keys::MENU_QUIT))
                     .on_click(cx.listener(|this, _, window, cx| {

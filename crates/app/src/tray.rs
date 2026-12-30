@@ -155,10 +155,14 @@ fn toggle_popover(anchor: MenuBarAnchor, cx: &mut App) {
     };
     let height = preferred_height(state.read(cx));
     let width_f = f32::from(POPOVER_WIDTH);
+    let height_f = f32::from(height);
     let margin_f = f32::from(POPOVER_SCREEN_MARGIN);
     let max_x = (anchor.screen_width - width_f - margin_f).max(margin_f);
     let x = (anchor.center_x - width_f / HALF).clamp(margin_f, max_x);
-    let y = anchor.bottom_y + f32::from(POPOVER_TOP_GAP);
+    // gpui_platform_macos places NSRect.origin.y (the window's bottom edge) at
+    // `screen_height - bounds.origin.y`, so passing `top_y + height` anchors the top edge
+    // cleanly right below the macOS menu bar icon.
+    let y = anchor.bottom_y + f32::from(POPOVER_TOP_GAP) + height_f;
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(

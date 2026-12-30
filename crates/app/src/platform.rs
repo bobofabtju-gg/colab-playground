@@ -531,28 +531,34 @@ mod mac_menubar {
         const FALLBACK_SCREEN_WIDTH: f32 = 1440.0;
         const HALF: f64 = 2.0;
 
-        let main_screen = NSScreen::mainScreen(mtm);
-        let screen_frame = main_screen.map(|s| s.frame());
-        let primary_height = screen_frame.map_or(FALLBACK_SCREEN_WIDTH as f64, |f| f.size.height);
-        let screen_width = screen_frame.map_or(FALLBACK_SCREEN_WIDTH, |f| f.size.width as f32);
-
         if let Some(button) = status_item.button(mtm)
             && let Some(window) = button.window()
         {
             let frame = window.frame();
-            let center_x = (frame.origin.x + frame.size.width / HALF) as f32;
-            let bottom_y = (primary_height - frame.origin.y).max(0.0) as f32;
+            let screen = window.screen().or_else(|| NSScreen::mainScreen(mtm));
+            let screen_frame = screen.map(|s| s.frame());
+            let (origin_x, origin_y, screen_width, screen_height) = match screen_frame {
+                Some(sf) => (sf.origin.x, sf.origin.y, sf.size.width, sf.size.height),
+                None => (
+                    0.0,
+                    0.0,
+                    FALLBACK_SCREEN_WIDTH as f64,
+                    FALLBACK_SCREEN_WIDTH as f64,
+                ),
+            };
+            let center_x = (frame.origin.x - origin_x + frame.size.width / HALF) as f32;
+            let bottom_y = (origin_y + screen_height - frame.origin.y).max(0.0) as f32;
             return MenuBarAnchor {
                 center_x,
                 bottom_y,
-                screen_width,
+                screen_width: screen_width as f32,
             };
         }
 
         MenuBarAnchor {
             center_x: FALLBACK_CENTER_X,
             bottom_y: FALLBACK_BOTTOM_Y,
-            screen_width,
+            screen_width: FALLBACK_SCREEN_WIDTH,
         }
     }
 
