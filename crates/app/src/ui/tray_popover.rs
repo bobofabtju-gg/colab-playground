@@ -33,30 +33,30 @@ use crate::{
     state::{AppState, Load, Overlay, RunPhase, runtime_label},
     ui::metrics::{
         APPLE_BLUE_HEX, APPLE_GREEN_HEX, APPLE_ORANGE_HEX, APPLE_RED_HEX, POPOVER_ACTION_RADIUS,
-        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE, POPOVER_CAPTION_SIZE,
-        POPOVER_DIVIDER_DARK_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_DIVIDER_LIGHT_ALPHA,
+        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_NO_SUBLINE_HEIGHT, POPOVER_BODY_SIZE,
+        POPOVER_BOTTOM_SAFETY, POPOVER_CAPTION_SIZE, POPOVER_DIVIDER_DARK_ALPHA,
+        POPOVER_DIVIDER_HEIGHT, POPOVER_DIVIDER_LIGHT_ALPHA, POPOVER_EXTRA_ROW_HEIGHT,
         POPOVER_FOOTER_HEIGHT, POPOVER_HEADER_LINE_GAP, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT,
         POPOVER_MIN_HEIGHT, POPOVER_PADDING_X, POPOVER_PADDING_Y, POPOVER_PILL_HEIGHT,
         POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS, POPOVER_RADIUS, POPOVER_ROW_GAP,
-        POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA, POPOVER_SECTION_GAP,
-        POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE, POPOVER_SUBTITLE_EXTRA_HEIGHT,
-        POPOVER_TITLE_SIZE, POPOVER_TOP_GAP, POPOVER_WARNING_HEIGHT, POPOVER_WIDTH,
+        POPOVER_ROW_HOVER_ALPHA, POPOVER_RUNTIME_ROW_HEIGHT, POPOVER_SECTION_GAP,
+        POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE, POPOVER_SUBLINE_TWO_HEIGHT,
+        POPOVER_SUBTITLE_EXTRA_HEIGHT, POPOVER_TITLE_SIZE, POPOVER_TOP_GAP, POPOVER_WARNING_HEIGHT,
+        POPOVER_WIDTH,
     },
 };
 
 const SECONDS_PER_HOUR: f64 = 3600.0;
-const MAX_RUNTIMES_SHOWN: usize = 5;
-const MAX_FORWARDS_SHOWN: usize = 4;
 
-/// Computes a tight, content-fitted popover height with zero excess bottom padding.
+/// Computes an exact content-fitted popover height (clamped to `POPOVER_MAX_HEIGHT`; beyond that
+/// the middle runtime/forward section scrolls while header and footer stay pinned).
 pub fn preferred_height(state: &AppState) -> gpui::Pixels {
     let (runtime_rows, subtitle_rows) = match state.runtimes() {
         Load::Ready(view) if !view.runtimes.is_empty() => {
-            let shown = view.runtimes.len().min(MAX_RUNTIMES_SHOWN);
+            let shown = view.runtimes.len();
             let with_sub = view
                 .runtimes
                 .iter()
-                .take(MAX_RUNTIMES_SHOWN)
                 .filter(|rt| {
                     rt.region.is_some()
                         || rt.estimated_rate_cu_per_hour.is_some_and(|r| r > 0.0)
@@ -68,22 +68,25 @@ pub fn preferred_height(state: &AppState) -> gpui::Pixels {
         }
         _ => (1, 0),
     };
-    let active_tunnels = state
-        .tunnels()
-        .filter(|t| !t.state.is_terminal())
-        .count()
-        .min(MAX_FORWARDS_SHOWN);
+    let active_tunnels = state.tunnels().filter(|t| !t.state.is_terminal()).count();
     let plugin_rows = usize::from(state.plugin_run().is_some());
     let extra_rows = (active_tunnels + plugin_rows).max(1);
+    let summary = state.usage_summary();
+    let has_subline_two = summary.known > 0;
     let unmanaged = state
         .usage()
         .iter()
         .map(|v| v.unmanaged_runtimes)
         .sum::<u32>();
 
-    let mut height = POPOVER_BASE_HEIGHT
-        + POPOVER_ROW_HEIGHT * ((runtime_rows + extra_rows) as f32)
-        + POPOVER_SUBTITLE_EXTRA_HEIGHT * (subtitle_rows as f32);
+    let mut height = POPOVER_BASE_NO_SUBLINE_HEIGHT
+        + POPOVER_RUNTIME_ROW_HEIGHT * (runtime_rows as f32)
+        + POPOVER_SUBTITLE_EXTRA_HEIGHT * (subtitle_rows as f32)
+        + POPOVER_EXTRA_ROW_HEIGHT * (extra_rows as f32)
+        + POPOVER_BOTTOM_SAFETY;
+    if has_subline_two {
+        height += POPOVER_SUBLINE_TWO_HEIGHT;
+    }
     if unmanaged > 0 {
         height += POPOVER_WARNING_HEIGHT;
     }
@@ -460,14 +463,26 @@ impl Render for TrayPopoverView {
                 .bg(divider_color)
         };
 
+        let scrollable_middle = div()
+            .id("popover-middle-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(POPOVER_SECTION_GAP)
+            .overflow_y_scroll()
+            .overflow_x_hidden()
+            .child(runtimes_box)
+            .child(divider())
+            .child(extras_box);
+
         root = root
             .child(header)
             .child(divider())
             .child(refresh_pill)
             .child(divider())
-            .child(runtimes_box)
-            .child(divider())
-            .child(extras_box)
+            .child(scrollable_middle)
             .child(divider())
             .child(footer);
 
@@ -567,7 +582,6 @@ fn build_runtime_rows(state: &AppState, cx: &App) -> Vec<PopoverRow> {
             let now = state.sessions_now();
             view.runtimes
                 .iter()
-                .take(MAX_RUNTIMES_SHOWN)
                 .map(|runtime| runtime_row(runtime, now, cx))
                 .collect()
         }
@@ -634,7 +648,7 @@ fn build_forward_plugin_rows(state: &AppState, cx: &App) -> Vec<PopoverRow> {
     }
 
     let mut rows = Vec::new();
-    for tunnel in active_tunnels.into_iter().take(MAX_FORWARDS_SHOWN) {
+    for tunnel in active_tunnels {
         let (key, tone) = match tunnel.state {
             TunnelState::Up => (keys::TRAY_FORWARD_UP, RowTone::Success),
             TunnelState::Starting => (keys::TRAY_FORWARD_STARTING, RowTone::Active),
