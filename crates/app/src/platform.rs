@@ -496,13 +496,13 @@ mod mac_menubar {
     use gpui::{App, AsyncApp};
     use objc2::{
         DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-        runtime::{AnyObject, Bool, NSObject},
+        runtime::{AnyClass, AnyObject, Bool, NSObject},
         sel,
     };
     use objc2_app_kit::{
         NSApplication, NSAutoresizingMaskOptions, NSColor, NSEvent, NSImage, NSScreen,
         NSStatusBar, NSStatusItem, NSUserInterfaceItemIdentification,
-        NSVariableStatusItemLength, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVariableStatusItemLength, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
         NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -672,20 +672,42 @@ mod mac_menubar {
                 .any(|subview| subview.identifier().is_some_and(|id| *id == *effect_id));
             if !already_installed {
                 let bounds = content_view.bounds();
-                let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), bounds);
-                effect.setIdentifier(Some(&effect_id));
-                effect.setMaterial(NSVisualEffectMaterial::Menu);
-                effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-                effect.setState(NSVisualEffectState::Active);
-                effect.setAutoresizingMask(
-                    NSAutoresizingMaskOptions::ViewWidthSizable
-                        | NSAutoresizingMaskOptions::ViewHeightSizable,
-                );
-                content_view.addSubview_positioned_relativeTo(
-                    &effect,
-                    NSWindowOrderingMode::Below,
-                    None,
-                );
+                let resize_mask = NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable;
+
+                // Prefer macOS 26/27+ native Liquid Glass (`NSGlassEffectView`, identical to
+                // Control Center / Battery menu bar cards); fall back to translucent HUD
+                // `NSVisualEffectView` on older macOS releases.
+                if let Some(glass_cls) = AnyClass::get(c"NSGlassEffectView") {
+                    unsafe {
+                        let raw: *mut AnyObject = msg_send![glass_cls, alloc];
+                        let raw: *mut AnyObject = msg_send![raw, initWithFrame: bounds];
+                        if let Some(glass_view) = Retained::from_raw(raw.cast::<NSView>()) {
+                            let _: () = msg_send![&*glass_view, setCornerRadius: corner_radius];
+                            glass_view.setIdentifier(Some(&effect_id));
+                            glass_view.setAutoresizingMask(resize_mask);
+                            content_view.addSubview_positioned_relativeTo(
+                                &glass_view,
+                                NSWindowOrderingMode::Below,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    const FALLBACK_ALPHA: f64 = 0.72;
+                    let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), bounds);
+                    effect.setIdentifier(Some(&effect_id));
+                    effect.setMaterial(NSVisualEffectMaterial::Popover);
+                    effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                    effect.setState(NSVisualEffectState::Active);
+                    effect.setAlphaValue(FALLBACK_ALPHA);
+                    effect.setAutoresizingMask(resize_mask);
+                    content_view.addSubview_positioned_relativeTo(
+                        &effect,
+                        NSWindowOrderingMode::Below,
+                        None,
+                    );
+                }
             }
         }
 

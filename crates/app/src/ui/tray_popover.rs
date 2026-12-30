@@ -33,11 +33,10 @@ use crate::{
     state::{AppState, Load, Overlay, RunPhase, runtime_label},
     ui::metrics::{
         APPLE_BLUE_HEX, APPLE_GREEN_HEX, APPLE_ORANGE_HEX, APPLE_RED_HEX, POPOVER_ACTION_RADIUS,
-        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE,
-        POPOVER_BORDER_DARK_ALPHA, POPOVER_BORDER_LIGHT_ALPHA, POPOVER_CAPTION_SIZE,
-        POPOVER_DIVIDER_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_FOOTER_HEIGHT,
-        POPOVER_HEADER_LINE_GAP, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT, POPOVER_MIN_HEIGHT,
-        POPOVER_PADDING_X, POPOVER_PADDING_Y, POPOVER_PILL_ALPHA, POPOVER_PILL_HEIGHT,
+        POPOVER_BADGE_IDLE_ALPHA, POPOVER_BASE_HEIGHT, POPOVER_BODY_SIZE, POPOVER_CAPTION_SIZE,
+        POPOVER_DIVIDER_DARK_ALPHA, POPOVER_DIVIDER_HEIGHT, POPOVER_DIVIDER_LIGHT_ALPHA,
+        POPOVER_FOOTER_HEIGHT, POPOVER_HEADER_LINE_GAP, POPOVER_ICON_CIRCLE, POPOVER_MAX_HEIGHT,
+        POPOVER_MIN_HEIGHT, POPOVER_PADDING_X, POPOVER_PADDING_Y, POPOVER_PILL_HEIGHT,
         POPOVER_PILL_HOVER_ALPHA, POPOVER_PILL_RADIUS, POPOVER_RADIUS, POPOVER_ROW_GAP,
         POPOVER_ROW_HEIGHT, POPOVER_ROW_HOVER_ALPHA, POPOVER_SECTION_GAP,
         POPOVER_SMALL_ICON_CIRCLE, POPOVER_SUBCAPTION_SIZE, POPOVER_SUBTITLE_EXTRA_HEIGHT,
@@ -165,15 +164,13 @@ impl Render for TrayPopoverView {
         let fg = theme.colors.fg;
         let muted = theme.colors.fg_muted;
 
-        // Completely transparent GPUI surface so macOS's native `NSVisualEffectMaterial::Menu`
-        // backdrop renders authentic system translucency without any opaque grey/white veil.
-        let border_color = if is_dark {
-            white().opacity(POPOVER_BORDER_DARK_ALPHA)
+        // Completely transparent GPUI surface so macOS's native `NSGlassEffectView` Liquid Glass
+        // renders authentic translucency, refraction and rim highlight with zero opaque veil.
+        let divider_color = if is_dark {
+            white().opacity(POPOVER_DIVIDER_DARK_ALPHA)
         } else {
-            black().opacity(POPOVER_BORDER_LIGHT_ALPHA)
+            black().opacity(POPOVER_DIVIDER_LIGHT_ALPHA)
         };
-        let divider_color = fg.opacity(POPOVER_DIVIDER_ALPHA);
-        let pill_bg = fg.opacity(POPOVER_PILL_ALPHA);
         let pill_hover = fg.opacity(POPOVER_PILL_HOVER_ALPHA);
         let row_hover = fg.opacity(POPOVER_ROW_HOVER_ALPHA);
         let idle_badge = fg.opacity(POPOVER_BADGE_IDLE_ALPHA);
@@ -202,16 +199,14 @@ impl Render for TrayPopoverView {
             .flex()
             .flex_col()
             .rounded(POPOVER_RADIUS)
-            .border_1()
-            .border_color(border_color)
             .px(POPOVER_PADDING_X)
             .py(POPOVER_PADDING_Y)
             .gap(POPOVER_SECTION_GAP)
-            .text_color(fg)
-            .overflow_hidden();
+            .text_color(fg);
 
         // 1. Header ("Colab Playground | 2,496.9 CU" + Account + Status/ETA, tight 2px spacing).
         let mut header = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(POPOVER_HEADER_LINE_GAP)
@@ -266,30 +261,36 @@ impl Render for TrayPopoverView {
             );
         }
 
-        // 2. Compact 25px pill button (mirrors "Charge to Full Now" sandwiched between dividers).
+        // 2. Action row between two crisp horizontal dividers (mirrors "Charge to Full Now":
+        // clean transparent row at rest, pill highlight on hover).
         let refresh_pill = div()
             .id("popover-refresh-pill")
+            .flex_shrink_0()
             .w_full()
             .h(POPOVER_PILL_HEIGHT)
             .flex()
             .items_center()
-            .rounded(POPOVER_ACTION_RADIUS)
-            .bg(pill_bg)
+            .rounded(POPOVER_PILL_RADIUS)
             .hover(move |s| s.bg(pill_hover))
             .cursor_pointer()
-            .px_2p5()
+            .px_2()
             .text_size(POPOVER_BODY_SIZE)
             .child(tr(cx, keys::TRAY_REFRESH))
             .on_click(cx.listener(|this, _, _, cx| this.refresh_now(cx)));
 
         // 3. Section 1: Runtimes (mirrors "Energy Mode").
-        let mut runtimes_box = div().flex().flex_col().gap(POPOVER_ROW_GAP).child(
-            div()
-                .text_size(POPOVER_CAPTION_SIZE)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(runtimes_heading),
-        );
+        let mut runtimes_box = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(POPOVER_ROW_GAP)
+            .child(
+                div()
+                    .text_size(POPOVER_CAPTION_SIZE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .child(runtimes_heading),
+            );
 
         for (idx, row) in runtime_section.into_iter().enumerate() {
             let badge_bg = match row.tone {
@@ -354,13 +355,18 @@ impl Render for TrayPopoverView {
         }
 
         // 4. Section 2: Forwards & Plugins (mirrors "Using Significant Energy").
-        let mut extras_box = div().flex().flex_col().gap(POPOVER_ROW_GAP).child(
-            div()
-                .text_size(POPOVER_CAPTION_SIZE)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(muted)
-                .child(extras_heading),
-        );
+        let mut extras_box = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(POPOVER_ROW_GAP)
+            .child(
+                div()
+                    .text_size(POPOVER_CAPTION_SIZE)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(extras_heading),
+            );
         for (idx, row) in forward_plugin_rows.into_iter().enumerate() {
             let badge_bg = match row.tone {
                 RowTone::Active => apple_blue.into(),
@@ -410,6 +416,7 @@ impl Render for TrayPopoverView {
 
         // 5. Footer ("Open Colab Playground" left, compact "Quit" right).
         let footer = div()
+            .flex_shrink_0()
             .h(POPOVER_FOOTER_HEIGHT)
             .flex()
             .items_center()
@@ -445,7 +452,13 @@ impl Render for TrayPopoverView {
                     })),
             );
 
-        let divider = || div().w_full().h(POPOVER_DIVIDER_HEIGHT).bg(divider_color);
+        let divider = || {
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .h(POPOVER_DIVIDER_HEIGHT)
+                .bg(divider_color)
+        };
 
         root = root
             .child(header)
