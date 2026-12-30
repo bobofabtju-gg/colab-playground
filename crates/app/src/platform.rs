@@ -501,8 +501,9 @@ mod mac_menubar {
     };
     use objc2_app_kit::{
         NSApplication, NSAutoresizingMaskOptions, NSColor, NSEvent, NSImage, NSScreen,
-        NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSVisualEffectBlendingMode,
-        NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
+        NSStatusBar, NSStatusItem, NSUserInterfaceItemIdentification,
+        NSVariableStatusItemLength, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+        NSVisualEffectState, NSVisualEffectView, NSWindowOrderingMode,
     };
     use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -510,8 +511,8 @@ mod mac_menubar {
 
     /// Matches `NSPopUpWindowLevel` used by `gpui_platform_macos` for `WindowKind::PopUp`.
     const POPUP_WINDOW_LEVEL: isize = 101;
-    /// Tag attached to our native `NSVisualEffectView` so we never insert duplicates.
-    const EFFECT_VIEW_TAG: isize = 0x4350_474C;
+    /// Identifier attached to our native `NSVisualEffectView` so we never insert duplicates.
+    const EFFECT_VIEW_ID: &str = "colab-playground-popover-effect";
 
     type OnClick = Rc<dyn Fn(MenuBarAnchor, &mut App)>;
 
@@ -664,10 +665,15 @@ mod mac_menubar {
                 }
             }
 
-            let existing = content_view.viewWithTag(EFFECT_VIEW_TAG);
-            if existing.is_none() {
+            let effect_id = NSString::from_str(EFFECT_VIEW_ID);
+            let already_installed = content_view
+                .subviews()
+                .iter()
+                .any(|subview| subview.identifier().is_some_and(|id| *id == *effect_id));
+            if !already_installed {
                 let bounds = content_view.bounds();
                 let effect = NSVisualEffectView::initWithFrame(mtm.alloc(), bounds);
+                effect.setIdentifier(Some(&effect_id));
                 effect.setMaterial(NSVisualEffectMaterial::Menu);
                 effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
                 effect.setState(NSVisualEffectState::Active);
@@ -675,14 +681,11 @@ mod mac_menubar {
                     NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable,
                 );
-                unsafe {
-                    let _: () = msg_send![&*effect, setTag: EFFECT_VIEW_TAG];
-                    content_view.addSubview_positioned_relativeTo(
-                        &effect,
-                        NSWindowOrderingMode::Below,
-                        None,
-                    );
-                }
+                content_view.addSubview_positioned_relativeTo(
+                    &effect,
+                    NSWindowOrderingMode::Below,
+                    None,
+                );
             }
         }
 
